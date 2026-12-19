@@ -116,7 +116,7 @@ jobs:
           OPENJDK_MAJOR_VERSION=${{ matrix.openjdk_version }}
     # Report-only for now (fail-build: false). Set it to true to block publishing on findings.
     - name: Scan image for vulnerabilities
-      uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7
+      uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
       with:
         image: scan-candidate:local
         severity-cutoff: high
