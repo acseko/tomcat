@@ -1,35 +1,93 @@
+# syntax=docker/dockerfile:1
+
+# TODO: pin the base image by digest (tags are mutable), e.g.
+#   docker buildx imagetools inspect redhat/ubi10:latest
+#   FROM redhat/ubi10:latest@sha256:<digest>
+# Dependabot (docker ecosystem, see .github/dependabot.yml) then keeps the digest current.
+
+############################################################
+# Stage 1: unpack and harden Tomcat (nothing from here ends
+# up in the final image except /opt/apache-tomcat)
+############################################################
+FROM redhat/ubi10:latest AS tomcat-builder
+
+WORKDIR /build
+COPY target/packages/tomcat-*.tar.gz ./
+
+# Unpack Tomcat without the bundled webapps (manager, examples, docs, ...) and harden conf/server.xml:
+#   - disable the shutdown port (stop the container with a signal instead)
+#   - hide the Tomcat version / stack traces on error pages
+#   - add the health check valve
+# The sed edits are guarded: if upstream's server.xml layout changes, the build fails
+# instead of silently producing an unhardened image.
+RUN set -eu; \
+    fail() { echo "ERROR: $*" >&2; exit 1; }; \
+    mkdir -p /opt/apache-tomcat; \
+    tar -xzf "$(ls tomcat-*.tar.gz | head -1)" -C /opt/apache-tomcat \
+        --strip-components=1 --no-same-owner \
+        --exclude='apache-tomcat-*/webapps/*'; \
+    cd /opt/apache-tomcat; \
+    mkdir -p webapps; \
+    [ "$(grep -c '<Server port="8005" shutdown="SHUTDOWN">' conf/server.xml)" = 1 ] || fail "unexpected <Server> element in server.xml"; \
+    [ "$(grep -c '</Host>' conf/server.xml)" = 1 ] || fail "expected exactly one </Host> in server.xml"; \
+    sed -i \
+        -e 's|<Server port="8005" shutdown="SHUTDOWN">|<Server port="-1" shutdown="SHUTDOWN">|' \
+        -e 's|<Listener className="org.apache.catalina.core.AprLifecycleListener" />|<!-- & -->|' \
+        -e 's|^\( *\)</Host>|\1  <Valve className="org.apache.catalina.valves.HealthCheckValve" />\n\1  <Valve className="org.apache.catalina.valves.ErrorReportValve" showReport="false" showServerInfo="false" />\n\1</Host>|' \
+        conf/server.xml; \
+    grep -q '<Server port="-1"' conf/server.xml || fail "shutdown port was not disabled"; \
+    grep -q 'valves.HealthCheckValve' conf/server.xml || fail "HealthCheckValve was not added"; \
+    grep -q 'valves.ErrorReportValve' conf/server.xml || fail "ErrorReportValve was not added"; \
+    printf '\n%s\n%s\n' \
+        "org.apache.tomcat.util.digester.REPLACE_SYSTEM_PROPERTIES=true" \
+        "org.apache.tomcat.util.digester.PROPERTY_SOURCE=org.apache.tomcat.util.digester.EnvironmentPropertySource" \
+        >> conf/catalina.properties
+
+############################################################
+# Stage 2: runtime image
+############################################################
 FROM redhat/ubi10:latest
+
+ARG OPENJDK_MAJOR_VERSION=21
+ARG TOMCAT_MAJOR_VERSION
 
 LABEL org.opencontainers.image.title=MyTomcatDemo
 LABEL org.opencontainers.image.description="Nothing to prod, only demo"
 LABEL org.opencontainers.image.vendor=acseko
-  
-ARG OPENJDK_MAJOR_VERSION=21
+LABEL hu.acseko.tomcat.major-version=${TOMCAT_MAJOR_VERSION}
 
-RUN dnf install -y --disableplugin=subscription-manager https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm && \
-  dnf update -y --disableplugin=subscription-manager && \
-  dnf upgrade -y --disableplugin=subscription-manager && \
-  dnf install -y --disableplugin=subscription-manager java-${OPENJDK_MAJOR_VERSION}-openjdk-headless sed xmlstarlet jq lsof tini procps && \
-  rm -rf /usr/lib/python*/site-packages/* usr/lib64/python*/site-packages/*
-
-RUN mkdir -p /home/tomcat/apache-tomcat
-WORKDIR /home/tomcat/apache-tomcat
-COPY target/packages/tomcat-*.tar.gz /home/tomcat/apache-tomcat/
-RUN tar -xvzf "$(ls tomcat-*.tar.gz |head -1)" --strip-components=1 --exclude=apache-tomcat-*/webapps/* && \
-  sed -i -e 's|<Listener className="org.apache.catalina.core.AprLifecycleListener" />|<!-- <Listener className="org.apache.catalina.core.AprLifecycleListener" /> -->|g' \
-    conf/server.xml && \
-  echo "org.apache.tomcat.util.digester.REPLACE_SYSTEM_PROPERTIES=true" >> conf/catalina.properties && \
-  echo "org.apache.tomcat.util.digester.PROPERTY_SOURCE=org.apache.tomcat.util.digester.EnvironmentPropertySource" >> conf/catalina.properties && \
-  xmlstarlet ed -P -S -L -s /Server/Service/Engine/Host -t elem -n HCValve -v "" -i //HCValve -t attr -n "className" -v "org.apache.catalina.valves.HealthCheckValve" \
-    -r //HCValve -v Valve conf/server.xml && \
-  rm -rf tomcat-*.tar.gz && \
-  ln -s $(dirname $(dirname $(realpath $(which java)))) /usr/lib/jvm/openjdk
+# Only the JDK is installed: no EPEL, no xmlstarlet/jq/lsof/procps/tini.
+# (tini is not needed: Tomcat runs as PID 1 via exec and handles SIGTERM itself; use `--init` if you want zombie reaping.)
+# The python site-packages are removed afterwards, so dnf cannot be used inside the final image.
+RUN dnf update -y --disableplugin=subscription-manager && \
+    dnf install -y --disableplugin=subscription-manager java-${OPENJDK_MAJOR_VERSION}-openjdk-headless && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum && \
+    rm -rf /usr/lib/python*/site-packages/* /usr/lib64/python*/site-packages/* && \
+    groupadd --system --gid 10001 tomcat && \
+    useradd --system --uid 10001 --gid tomcat --no-create-home --home-dir /home/tomcat --shell /sbin/nologin tomcat && \
+    ln -s "$(dirname "$(dirname "$(realpath "$(which java)")")")" /usr/lib/jvm/openjdk
 
 ENV JAVA_HOME=/usr/lib/jvm/openjdk
 ENV CATALINA_HOME=/home/tomcat/apache-tomcat
-COPY target/packages/log4j*.jar ${CATALINA_HOME}/lib/
 ENV PATH=${PATH}:/home/tomcat:${CATALINA_HOME}/bin
 
-ADD entrypoint.sh /home/tomcat/entrypoint.sh
-ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["startup.sh"]
+COPY --from=tomcat-builder /opt/apache-tomcat ${CATALINA_HOME}
+COPY target/packages/log4j*.jar ${CATALINA_HOME}/lib/
+COPY --chmod=0555 entrypoint.sh /home/tomcat/entrypoint.sh
+
+# Program files stay root-owned and read-only for the tomcat user;
+# only logs/temp/work and conf/Catalina (runtime state) are writable by it.
+RUN set -eu; \
+    cd "${CATALINA_HOME}"; \
+    chmod 755 bin/*.sh; \
+    chmod -R go+rX bin lib; \
+    chgrp -R tomcat conf; \
+    chmod -R g+rX,o-rwx conf; \
+    mkdir -p conf/Catalina/localhost logs temp work; \
+    chown -R tomcat:tomcat logs temp work conf/Catalina
+
+WORKDIR ${CATALINA_HOME}
+USER 10001:10001
+
+ENTRYPOINT ["/home/tomcat/entrypoint.sh"]
