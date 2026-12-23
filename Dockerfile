@@ -48,7 +48,7 @@ RUN set -eu; \
 ############################################################
 FROM redhat/ubi10:latest
 
-ARG OPENJDK_MAJOR_VERSION=21
+ARG OPENJDK_MAJOR_VERSION=25
 ARG TOMCAT_MAJOR_VERSION
 
 LABEL org.opencontainers.image.title=MyTomcatDemo
@@ -68,6 +68,17 @@ RUN dnf update -y --disableplugin=subscription-manager && \
     useradd --system --uid 10001 --gid tomcat --no-create-home --home-dir /home/tomcat --shell /sbin/nologin tomcat && \
     ln -s "$(dirname "$(dirname "$(realpath "$(which java)")")")" /usr/lib/jvm/openjdk
 
+# Post-quantum TLS: the hybrid key exchange X25519MLKEM768 (ML-KEM, FIPS 203) is in OpenJDK 25.0.5 and newer;
+# OpenJDK 21 does not have it. Fail the build instead of silently shipping an image that can only negotiate
+# classical key exchange. (RHEL in FIPS mode disables the hybrid groups in Java.)
+RUN set -eu; \
+    fail() { echo "ERROR: $*" >&2; exit 1; }; \
+    [ "${OPENJDK_MAJOR_VERSION}" -ge 25 ] || fail "post-quantum TLS needs OpenJDK 25 or newer (OPENJDK_MAJOR_VERSION=${OPENJDK_MAJOR_VERSION})"; \
+    cur="$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java\.version = //p')"; \
+    [ -n "${cur}" ] || fail "could not determine the installed OpenJDK version"; \
+    [ "$(printf '%s\n%s\n' 25.0.5 "${cur}" | sort -V | head -n 1)" = "25.0.5" ] || fail "OpenJDK ${cur} is older than 25.0.5 (no hybrid ML-KEM key exchange)"; \
+    echo "OpenJDK ${cur}: hybrid post-quantum TLS key exchange available"
+
 ENV JAVA_HOME=/usr/lib/jvm/openjdk
 ENV CATALINA_HOME=/home/tomcat/apache-tomcat
 ENV PATH=${PATH}:/home/tomcat:${CATALINA_HOME}/bin
@@ -75,6 +86,8 @@ ENV PATH=${PATH}:/home/tomcat:${CATALINA_HOME}/bin
 COPY --from=tomcat-builder /opt/apache-tomcat ${CATALINA_HOME}
 COPY target/packages/log4j*.jar ${CATALINA_HOME}/lib/
 COPY --chmod=0555 entrypoint.sh /home/tomcat/entrypoint.sh
+# TLS-only server config, used by entrypoint.sh when TLS_KEYSTORE_FILE is set (lands in conf/, so the permission fix below covers it).
+COPY server-tls.xml ${CATALINA_HOME}/conf/server-tls.xml
 
 # Program files stay root-owned and read-only for the tomcat user;
 # only logs/temp/work and conf/Catalina (runtime state) are writable by it.
