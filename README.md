@@ -23,4 +23,4 @@ The image is set up so that TLS connections can use the hybrid key exchange `X25
 - **CI checks it.** The workflow starts the built image with a throw-away certificate and fails unless the handshake negotiates `X25519MLKEM768`, so a JDK or crypto-policy change that silently drops the hybrid group is caught before publishing.
 - **Limits.** The hybrid key exchange protects confidentiality only: certificates and signatures are still classical, because no public CA issues post-quantum certificates yet. Java does not use the hybrid groups when the host runs in FIPS mode.
 
-https://scout.docker.com/reports/org/acseko/host/hub.docker.com/repo/acseko%2Ftomcat10-java21/tag/latest/digest/sha256%3A54d76c6074e8ea6c3315a2e8b9c5c56608a4df7ced2f2e275ae6dbffcfc3d208?utm_source=hub&utm_medium=actions-button
+https://scout.docker.com/reports/org/acseko/host/hub.docker.com/repo/acseko%2Ftomcat10-java25/tag/latest/digest/sha256%3Af03dba1e30749b911e858d4e24697a8d2fb7776c52b72f08d3ebc8ad5ff9af3f?utm_source=hub&utm_medium=actions-button
